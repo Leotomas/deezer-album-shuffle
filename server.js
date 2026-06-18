@@ -20,6 +20,13 @@ const url = require('url');
 
 const PORT = 3001;
 
+// ── Logging ─────────────────────────────────────────
+const DEBUG = process.env.DEBUG !== '0'; // on by default; set DEBUG=0 to silence verbose logs
+function ts() { return new Date().toISOString(); }
+function log(...args) { console.log(`[${ts()}]`, ...args); }
+function dbg(...args) { if (DEBUG) console.log(`[${ts()}] [dbg]`, ...args); }
+function errLog(...args) { console.error(`[${ts()}] [error]`, ...args); }
+
 // ── Config ──────────────────────────────────────────
 let ARL = process.env.DEEZER_ARL || '';
 let SID = '';
@@ -29,6 +36,7 @@ let USER_OPTIONS = {};
 let DZR_UNIQ_ID = '';
 let FAMILY_USER_ID = '';
 let ARL_EXPIRY = null; // ISO date when ARL cookie expires
+let SESSION_TIME = 0;  // epoch ms when SID/LICENSE_TOKEN were last (re)fetched
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 
 function loadConfig() {
@@ -116,7 +124,7 @@ function buildQuery(method, extra = {}) {
   return Object.entries(qp).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
 }
 
-function gwPost(method, params = {}) {
+function gwPostRaw(method, params = {}) {
   return new Promise((resolve, reject) => {
     const qs = buildQuery(method);
     const postData = JSON.stringify(params);
@@ -129,7 +137,10 @@ function gwPost(method, params = {}) {
     const req = https.request(opts, res => {
       let data = '';
       res.on('data', c => data += c);
-      res.on('end', () => { try { resolve(JSON.parse(data)); } catch { reject(new Error('Invalid JSON from gateway POST')); } });
+      res.on('end', () => {
+        try { resolve({ json: JSON.parse(data), status: res.statusCode }); }
+        catch { reject(new Error(`Invalid JSON from gateway POST (${method}, http ${res.statusCode}, ${data.length} bytes): ${data.slice(0, 120)}`)); }
+      });
     });
     req.on('error', reject);
     req.write(postData);
@@ -137,7 +148,7 @@ function gwPost(method, params = {}) {
   });
 }
 
-function gwGet(method, extraParams = {}) {
+function gwGetRaw(method, extraParams = {}) {
   return new Promise((resolve, reject) => {
     const qs = buildQuery(method, extraParams);
     const opts = {
@@ -149,12 +160,44 @@ function gwGet(method, extraParams = {}) {
     const req = https.request(opts, res => {
       let data = '';
       res.on('data', c => data += c);
-      res.on('end', () => { try { resolve(JSON.parse(data)); } catch { reject(new Error('Invalid JSON from gateway GET')); } });
+      res.on('end', () => {
+        try { resolve({ json: JSON.parse(data), status: res.statusCode }); }
+        catch { reject(new Error(`Invalid JSON from gateway GET (${method}, http ${res.statusCode}, ${data.length} bytes): ${data.slice(0, 120)}`)); }
+      });
     });
     req.on('error', reject);
     req.end();
   });
 }
+
+// Gateway call with automatic one-shot re-auth: if the response is an auth error
+// (expired session) or the body isn't valid JSON (Deezer served a login/error page),
+// re-authenticate and retry once. This is the core fix for streaming dying after hours.
+async function gwCall(kind, method, params, _retried = false) {
+  const t0 = Date.now();
+  try {
+    const { json, status } = kind === 'POST' ? await gwPostRaw(method, params) : await gwGetRaw(method, params);
+    if (!_retried && isAuthError(json)) {
+      dbg(`gw ${kind} ${method} → auth error ${JSON.stringify(json.error).slice(0, 120)} — re-authing & retrying`);
+      await reauth(`auth error on ${method}`);
+      return gwCall(kind, method, params, true);
+    }
+    dbg(`gw ${kind} ${method} ok in ${Date.now() - t0}ms${json.error ? ' (error: ' + JSON.stringify(json.error).slice(0, 120) + ')' : ''}`);
+    return json;
+  } catch (e) {
+    // Parse failure / network error — likely an expired session served non-JSON.
+    if (!_retried) {
+      dbg(`gw ${kind} ${method} threw "${e.message}" — re-authing & retrying`);
+      await reauth(`exception on ${method}: ${e.message}`);
+      return gwCall(kind, method, params, true);
+    }
+    errLog(`gw ${kind} ${method} failed after retry:`, e.message);
+    throw e;
+  }
+}
+
+function gwPost(method, params = {}) { return gwCall('POST', method, params); }
+function gwGet(method, extraParams = {}) { return gwCall('GET', method, extraParams); }
 
 // Call www.deezer.com/ajax/gw-light.php (for getUserData with license_token)
 function gwLightGet(method) {
@@ -174,6 +217,40 @@ function gwLightGet(method) {
     req.on('error', reject);
     req.end();
   });
+}
+
+// Detect a Deezer gateway response that indicates an expired/invalid session.
+// Errors come back either as an array of strings/objects, or as an object keyed
+// by an error code (e.g. {"VALID_TOKEN_REQUIRED": "..."}).
+function isAuthError(parsed) {
+  if (!parsed || !parsed.error) return false;
+  const err = parsed.error;
+  const re = /TOKEN|SESSION|AUTH|CSRF|GATEWAY_ERROR|DATA_ERROR/i;
+  if (Array.isArray(err)) {
+    if (err.length === 0) return false;
+    return err.some(e => re.test(typeof e === 'string' ? e : JSON.stringify(e)));
+  }
+  if (typeof err === 'object') return Object.keys(err).some(k => re.test(k));
+  if (typeof err === 'string') return re.test(err);
+  return false;
+}
+
+// Re-authenticate once, coalescing concurrent callers onto a single in-flight promise
+// so a burst of failing requests doesn't trigger an auth storm.
+let _reauthInFlight = null;
+function reauth(reason) {
+  if (_reauthInFlight) return _reauthInFlight;
+  _reauthInFlight = (async () => {
+    log(`Re-authenticating session — reason: ${reason}`);
+    SID = '';
+    LICENSE_TOKEN = '';
+    await initSession();
+    await fetchUserData();
+    SESSION_TIME = Date.now();
+    log(`Re-auth OK — sid=${SID ? SID.slice(0, 8) + '…' : 'none'} premium=${!!LICENSE_TOKEN}`);
+  })();
+  _reauthInFlight.catch(e => errLog('Re-auth failed:', e.message));
+  return _reauthInFlight.finally(() => { _reauthInFlight = null; });
 }
 
 // Init session
@@ -216,6 +293,8 @@ async function fetchUserData() {
     can_stream_hq: !!(options.web_hq || options.mobile_hq),
     country: results.COUNTRY || '',
   };
+  SESSION_TIME = Date.now();
+  dbg(`fetchUserData — user=${USER_ID} premium=${!!LICENSE_TOKEN} token=${LICENSE_TOKEN ? LICENSE_TOKEN.slice(0, 12) + '…' : 'none'}`);
   saveConfig();
   return { USER_ID, LICENSE_TOKEN, USER_OPTIONS };
 }
@@ -358,7 +437,7 @@ async function getTrackStreamUrl(trackId, quality = 1) {
       return { url: streamUrl, premium: true, encrypted: streamUrl.includes('/media/') || streamUrl.includes('/mobile/') };
     } catch (e) {
       if (e.message === 'UNAVAILABLE') throw new Error('Track not available for streaming');
-      console.error('Premium stream failed, falling back:', e.message);
+      errLog('Premium stream failed, falling back:', e.message);
     }
   }
 
@@ -438,11 +517,21 @@ async function handleAPI(req, res, pathname, query) {
     }
 
     if (!ARL) return jsonRes(res, 401, { error: 'No ARL set' });
+
+    // Proactively refresh the session/license token before it expires. Deezer's
+    // license_token (used by media.deezer.com) is only valid for a few hours, so a
+    // long-running server would otherwise serve stale tokens and 500 on every stream.
+    const SESSION_STALE_MS = 30 * 60 * 1000; // 30 min
+    if (SID && LICENSE_TOKEN && SESSION_TIME && (Date.now() - SESSION_TIME) > SESSION_STALE_MS) {
+      dbg(`Session is ${Math.round((Date.now() - SESSION_TIME) / 60000)}min old — proactive refresh`);
+      try { await reauth('proactive refresh (stale session)'); } catch (e) { errLog('Proactive refresh failed:', e.message); }
+    }
+
     if (!SID) {
-      try { await initSession(); } catch (e) { return jsonRes(res, 401, { error: 'Session failed: ' + e.message }); }
+      try { await initSession(); } catch (e) { errLog('Session init failed:', e.message); return jsonRes(res, 401, { error: 'Session failed: ' + e.message }); }
     }
     if (!LICENSE_TOKEN) {
-      try { await fetchUserData(); } catch (e) { console.error('User data fetch failed:', e.message); }
+      try { await fetchUserData(); } catch (e) { errLog('User data fetch failed:', e.message); }
     }
 
     // Status
@@ -557,7 +646,7 @@ async function handleAPI(req, res, pathname, query) {
           status: t.STATUS, // 0=not available, 1=available, 3=rights issue
         }));
         jsonRes(res, 200, { data: tracks });
-      } catch (e) { jsonRes(res, 500, { error: e.message }); }
+      } catch (e) { errLog(`album/${id}/tracks failed:`, e.message); jsonRes(res, 500, { error: e.message }); }
       return;
     }
 
@@ -615,7 +704,9 @@ async function handleAPI(req, res, pathname, query) {
       const trackId = pathname.split('/')[3];
       const quality = parseInt(query.quality) || (LICENSE_TOKEN ? 3 : 1);
       try {
+        dbg(`stream request track=${trackId} quality=${quality}`);
         const streamInfo = await getTrackStreamUrl(trackId, quality);
+        dbg(`stream track=${trackId} → premium=${!!streamInfo.premium} encrypted=${!!streamInfo.encrypted} preview=${!!streamInfo.preview}`);
         if (streamInfo.url) {
           const parsed = new URL(streamInfo.url);
           const opts = {
@@ -645,12 +736,12 @@ async function handleAPI(req, res, pathname, query) {
                     res.end(decrypted);
                   }
                 } catch (e) {
-                  console.error('Decrypt failed:', e.message);
+                  errLog(`decrypt failed track=${trackId}:`, e.message);
                   jsonRes(res, 500, { error: 'Decryption failed' });
                 }
               });
             });
-            proxyReq.on('error', () => jsonRes(res, 500, { error: 'Stream download failed' }));
+            proxyReq.on('error', (e) => { errLog(`stream track=${trackId} encrypted download failed:`, e.message); jsonRes(res, 500, { error: 'Stream download failed' }); });
             proxyReq.end();
           } else {
             // Not encrypted — proxy directly
@@ -663,13 +754,14 @@ async function handleAPI(req, res, pathname, query) {
               res.writeHead(proxyRes.statusCode, h);
               proxyRes.pipe(res);
             });
-            proxyReq.on('error', () => jsonRes(res, 500, { error: 'Stream failed' }));
+            proxyReq.on('error', (e) => { errLog(`stream track=${trackId} proxy failed:`, e.message); jsonRes(res, 500, { error: 'Stream failed' }); });
             proxyReq.end();
           }
           return;
         }
         jsonRes(res, 404, { error: 'No stream URL' });
       } catch (e) {
+        errLog(`stream track=${trackId} failed:`, e.message);
         jsonRes(res, 500, { error: e.message });
       }
       return;
@@ -784,7 +876,10 @@ const NR_CACHE_TTL = 60 * 60 * 1000;
     }
 
     jsonRes(res, 404, { error: 'Unknown route' });
-  } catch (e) { jsonRes(res, 500, { error: e.message }); }
+  } catch (e) {
+    errLog(`unhandled error on ${pathname}:`, e.stack || e.message);
+    jsonRes(res, 500, { error: e.message });
+  }
 }
 
 // ── Static ──────────────────────────────────────────
@@ -793,24 +888,36 @@ const MIME = { '.html':'text/html','.js':'application/javascript','.css':'text/c
 const server = http.createServer(async (req, res) => {
   const parsed = url.parse(req.url, true);
   if (req.method === 'OPTIONS') { res.writeHead(204, {'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET,POST,OPTIONS','Access-Control-Allow-Headers':'Content-Type,Range','Access-Control-Max-Age':'86400'}); res.end(); return; }
-  if (parsed.pathname.startsWith('/api/')) return handleAPI(req, res, parsed.pathname, parsed.query);
+  if (parsed.pathname.startsWith('/api/')) {
+    const t0 = Date.now();
+    res.on('finish', () => {
+      const line = `${req.method} ${parsed.pathname} → ${res.statusCode} in ${Date.now() - t0}ms`;
+      if (res.statusCode >= 500) errLog(line);
+      else dbg(line);
+    });
+    return handleAPI(req, res, parsed.pathname, parsed.query);
+  }
   let filePath = path.join(__dirname, parsed.pathname === '/' ? 'index.html' : parsed.pathname);
   sendFile(res, filePath, MIME[path.extname(filePath)] || 'application/octet-stream');
 });
 
+// Don't let a stray rejection/exception kill the long-running server silently.
+process.on('unhandledRejection', (reason) => errLog('unhandledRejection:', reason && reason.stack || reason));
+process.on('uncaughtException', (err) => errLog('uncaughtException:', err && err.stack || err));
+
 server.listen(PORT, '0.0.0.0', async () => {
-  console.log(`Deezer Album Shuffle on http://0.0.0.0:${PORT}`);
+  log(`Deezer Album Shuffle on http://0.0.0.0:${PORT} (DEBUG=${DEBUG ? 'on' : 'off'})`);
   if (ARL) {
-    console.log('ARL loaded');
+    log('ARL loaded');
     try {
       await initSession();
-      console.log('Session OK');
+      log('Session OK');
       await fetchUserData();
-      console.log('Premium:', !!LICENSE_TOKEN, '| License:', LICENSE_TOKEN ? LICENSE_TOKEN.slice(0,20) + '...' : 'none');
+      log('Premium:', !!LICENSE_TOKEN, '| License:', LICENSE_TOKEN ? LICENSE_TOKEN.slice(0,20) + '...' : 'none');
       const user = await getUser();
       USER_ID = user.USER_ID;
       saveConfig();
-      console.log('User:', user.BLOG_NAME || user.USER_NAME, 'ID:', user.USER_ID);
-    } catch (e) { console.log('Init failed:', e.message); }
-  } else { console.log('No ARL — use /api/set-arl'); }
+      log('User:', user.BLOG_NAME || user.USER_NAME, 'ID:', user.USER_ID);
+    } catch (e) { log('Init failed:', e.message); }
+  } else { log('No ARL — use /api/set-arl'); }
 });
