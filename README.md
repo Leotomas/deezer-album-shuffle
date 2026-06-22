@@ -4,6 +4,56 @@ Shuffle through your Deezer album library with full playback — no official API
 
 Uses the ARL cookie approach to authenticate with Deezer's internal APIs, with server-side BF-CBC decryption for premium streaming.
 
+It ships in two forms:
+
+- **Standalone Windows desktop app** (Tauri) — a single installer, no Node install required. See [Desktop app](#desktop-app-windowstauri).
+- **Plain Node server** — run `server.js` and open it in a browser. See [How to Run](#how-to-run).
+
+## Desktop app (Windows / Tauri)
+
+The desktop app is a thin [Tauri](https://tauri.app) shell (Rust + WebView2) that bundles `node.exe` as a **sidecar**. On launch it spawns the existing `server.js` on `localhost:3001` and points the window at it, so the UI and BF-CBC streaming logic are unchanged — just packaged as a standalone `.exe`/`.msi`.
+
+```
+Tauri (Rust shell)
+  └─ spawns sidecar: node.exe --openssl-legacy-provider server.js   (port 3001)
+  └─ WebView2 window loads http://localhost:3001
+```
+
+Your ARL/session is stored in `%APPDATA%\com.leotomas.deezer-shuffle\config.json` (not the read-only install dir).
+
+### Build prerequisites
+
+- **Rust** (stable, `x86_64-pc-windows-msvc`) — install via [rustup](https://rustup.rs)
+- **Visual Studio C++ Build Tools** ("Desktop development with C++" workload)
+- **Node.js** 18+ (used both for the build CLI and as the bundled sidecar)
+- **WebView2 runtime** (preinstalled on Windows 11)
+
+### Building the installers
+
+The bundled sidecar binary (`src-tauri/binaries/node-*`) is **git-ignored** because it's large and machine-specific. Recreate it from your local Node before building:
+
+```bash
+# 1. Install the Tauri CLI
+npm install
+
+# 2. Copy your local node.exe in as the sidecar (target-triple name required)
+#    Adjust the source path to wherever `node` lives on your machine.
+cp "$(dirname "$(which node)")/node.exe" \
+   src-tauri/binaries/node-x86_64-pc-windows-msvc.exe
+
+# 3. Build — produces an NSIS .exe and an .msi
+npm run build
+```
+
+Output:
+
+```
+src-tauri/target/release/bundle/nsis/Deezer Album Shuffle_1.0.0_x64-setup.exe
+src-tauri/target/release/bundle/msi/Deezer Album Shuffle_1.0.0_x64_en-US.msi
+```
+
+For live development, `npm run dev` runs the same flow against an unoptimized build.
+
 ## Dependencies
 
 - **Node.js** 18+ (v20+ recommended)

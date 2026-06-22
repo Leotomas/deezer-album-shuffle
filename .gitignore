@@ -1,5 +1,30 @@
+# ── Dependencies ─────────────────────────────────────
 node_modules/
-config.json
+
+# ── Logs ─────────────────────────────────────────────
 *.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ── Runtime data / secrets ───────────────────────────
+# Deezer ARL session, written at runtime — never commit.
+config.json
+
+# ── Editor / IDE ─────────────────────────────────────
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# ── OS files ─────────────────────────────────────────
 .DS_Store
 Thumbs.db
+desktop.ini
+
+# Rust / Tauri build artifacts are ignored in src-tauri/.gitignore

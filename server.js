@@ -1,5 +1,8 @@
-// Self-restart with --openssl-legacy-provider if needed (for BF-CBC decryption)
-if (!process.execArgv.includes('--openssl-legacy-provider')) {
+// Self-restart with --openssl-legacy-provider if needed (for BF-CBC decryption).
+// When bundled as a Tauri sidecar (DEEZER_CONFIG_PATH set) the parent passes the
+// flag explicitly, so we must NOT self-restart — a detached child would escape
+// Tauri's process tree and keep running after the app window is closed.
+if (!process.env.DEEZER_CONFIG_PATH && !process.execArgv.includes('--openssl-legacy-provider')) {
   const { spawn } = require('child_process');
   console.log('Restarting with --openssl-legacy-provider…');
   const child = spawn(process.argv[0], ['--openssl-legacy-provider', ...process.argv.slice(1)], {
@@ -18,7 +21,7 @@ const fs = require('fs');
 const path = require('path');
 const url = require('url');
 
-const PORT = 3001;
+const PORT = parseInt(process.env.PORT, 10) || 3001;
 
 // ── Logging ─────────────────────────────────────────
 const DEBUG = process.env.DEBUG !== '0'; // on by default; set DEBUG=0 to silence verbose logs
@@ -37,7 +40,9 @@ let DZR_UNIQ_ID = '';
 let FAMILY_USER_ID = '';
 let ARL_EXPIRY = null; // ISO date when ARL cookie expires
 let SESSION_TIME = 0;  // epoch ms when SID/LICENSE_TOKEN were last (re)fetched
-const CONFIG_PATH = path.join(__dirname, 'config.json');
+// When bundled as a Tauri sidecar the script lives in a read-only resource dir,
+// so the config is redirected to a writable location via DEEZER_CONFIG_PATH.
+const CONFIG_PATH = process.env.DEEZER_CONFIG_PATH || path.join(__dirname, 'config.json');
 
 function loadConfig() {
   try {

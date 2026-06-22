@@ -51,6 +51,11 @@ input{font-family:inherit}
 
 .ctrl-row{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;flex-wrap:wrap;gap:12px}
 .stats{font-size:.85rem;color:var(--tm)}
+.stats-group{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.wall-toggle{display:inline-flex;align-items:center;gap:6px;font-size:.78rem;color:var(--tm);background:var(--bg3);border:none;border-radius:999px;padding:5px 12px;cursor:pointer;transition:all var(--tr);user-select:none;white-space:nowrap}
+.wall-toggle svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.wall-toggle.on{background:var(--ac);color:#fff}
+.wall-toggle:hover{filter:brightness(1.18)}
 .shuffle-ctrls{display:flex;gap:8px}
 .cb{width:42px;height:42px;border-radius:50%;background:var(--bg3);transition:all var(--tr);display:flex;align-items:center;justify-content:center}
 .cb:hover{background:var(--ac);color:#fff}
@@ -206,7 +211,13 @@ input{font-family:inherit}
     </div>
 
     <div class="ctrl-row">
-      <div class="stats" id="stats"></div>
+      <div class="stats-group">
+        <div class="stats" id="stats"></div>
+        <button class="wall-toggle on" id="wallToggle" title="Toggle shuffled wall order" onclick="toggleWallShuffle()">
+          <svg viewBox="0 0 24 24"><path d="M16 3h5v5"/><path d="M4 20L21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/><path d="M9 9l4.5 4.5"/></svg>
+          <span id="wallToggleLabel">Shuffled</span>
+        </button>
+      </div>
       <div class="shuffle-ctrls">
         <button class="cb" title="Previous album" onclick="playPrevious()">
           <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
@@ -296,6 +307,8 @@ input{font-family:inherit}
 let allAlbums = [];
 let unavailableAlbums = new Set(); // Album IDs that can't be streamed
 let filtered = [];
+let orderedAlbums = [];   // allAlbums in the current wall order (shuffled or by add-date)
+let shuffleWall = true;   // wall starts shuffled on load; toggled via the button
 let queue = [];
 let history = [];
 let currentAlbum = null;
@@ -421,9 +434,7 @@ async function fetchAlbums() {
       start += items.length;
       hasMore = d.hasMore && items.length >= batchSize;
     }
-    filtered = shuffleArr([...allAlbums]);
-    updateStats();
-    renderGrid(filtered);
+    applyWallOrder();   // builds orderedAlbums per shuffleWall, applies any filter, renders
     // Batch-fix blank covers in the background
     fixAllBlankCovers();
   } catch (e) {
@@ -432,12 +443,30 @@ async function fetchAlbums() {
   }
 }
 
+/* ── Wall order (shuffle / by add-date) ──────────────── */
+// Rebuild the base wall order from allAlbums, then re-apply the current search.
+// Keeping a stable orderedAlbums means filtering (and clearing the filter) no
+// longer drops the shuffle back to add-date order.
+function applyWallOrder() {
+  orderedAlbums = shuffleWall ? shuffleArr([...allAlbums]) : [...allAlbums];
+  filterAlbums();
+}
+
+function toggleWallShuffle() {
+  shuffleWall = !shuffleWall;
+  const btn = document.getElementById('wallToggle');
+  btn.classList.toggle('on', shuffleWall);
+  document.getElementById('wallToggleLabel').textContent = shuffleWall ? 'Shuffled' : 'Sorted';
+  btn.title = shuffleWall ? 'Wall is shuffled — click for add-date order' : 'Wall is sorted by add date — click to shuffle';
+  applyWallOrder();
+}
+
 /* ── Filter / Search ─────────────────────────────────── */
 function filterAlbums() {
   const q = document.getElementById('searchInput').value.toLowerCase().trim();
-  if (!q) { filtered = [...allAlbums]; }
+  if (!q) { filtered = [...orderedAlbums]; }
   else {
-    filtered = allAlbums.filter(a =>
+    filtered = orderedAlbums.filter(a =>
       (a.artist?.name?.toLowerCase().includes(q)) ||
       (a.title?.toLowerCase().includes(q))
     );
